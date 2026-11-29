@@ -1,0 +1,22 @@
+{
+  "name": "local-snapshot-store",
+  "version": "1.0.0",
+  "private": true,
+  "description": "本地构建产物快照库：整版归档、按版本恢复、去重存储、可续跑恢复与元数据回收",
+  "bin": {
+    "snap": "bin/snap.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node test/run-tests.mjs",
+    "verify": "npm run build && node test/run-tests.mjs",
+    "start": "node bin/snap.js help"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}
