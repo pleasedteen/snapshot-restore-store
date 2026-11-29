@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { mkdirp } from './util';
+import { reconcilePendingReclaims } from './reclaim';
 
 export const DB_FILE = 'meta.db';
 export const BLOB_DIR = 'blobs';
@@ -76,6 +77,38 @@ CREATE TABLE IF NOT EXISTS restore_files (
   UNIQUE (task_id, rel)
 );
 CREATE INDEX IF NOT EXISTS idx_rfiles_task ON restore_files(task_id, status);
+
+-- 摘要代次：同摘要每"重新入库"一次代次 +1；active=1 表示当前代仍在使用。
+-- 回收记录按摘要定向查询，删除 blob 行也不清理这里，因此同摘要的历史代次可区分。
+CREATE TABLE IF NOT EXISTS blob_generations (
+  sha256     TEXT PRIMARY KEY,
+  generation INTEGER NOT NULL DEFAULT 1,
+  active     INTEGER NOT NULL DEFAULT 1
+);
+
+-- 回收记录：某一代次的内容被归零时落一条。status：
+--   pending_cleanup   仅有元数据变化（引用归零），正文尚在
+--   content_released  正文已从仓库物理移除
+--   reused            归零后同摘要重新入库，内容被新一代复用、未释放
+-- 只按 sha256 建索引：查询某个摘要无需读取正文、也不扫描其他摘要的历史。
+CREATE TABLE IF NOT EXISTS reclaim_events (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  sha256      TEXT NOT NULL,
+  generation  INTEGER NOT NULL,
+  size        INTEGER NOT NULL,
+  cause       TEXT NOT NULL,
+  operation   TEXT NOT NULL,
+  ref_kind    TEXT,
+  ref_id      INTEGER,
+  ref_detail  TEXT,
+  detail      TEXT NOT NULL,
+  zeroed_at   TEXT NOT NULL DEFAULT (datetime('now')),
+  status      TEXT NOT NULL CHECK (status IN ('pending_cleanup','content_released','reused')),
+  released_at TEXT,
+  UNIQUE (sha256, generation)
+);
+CREATE INDEX IF NOT EXISTS idx_reclaim_sha ON reclaim_events(sha256);
+CREATE INDEX IF NOT EXISTS idx_reclaim_status ON reclaim_events(status);
 `;
 
 export interface RepoLayout {
@@ -122,6 +155,13 @@ export function openRepo(root: string): { db: DatabaseSync; layout: RepoLayout }
         WHERE status = 'staging'
           AND (julianday('now') - julianday(created_at)) * 86400 > 300;`,
     );
+    // 回收中断后的对账：上一次进程可能在"元数据已归零 / 已删行"与"正文 unlink /
+    // 记录升级"之间被强制结束。这里只处理 pending_cleanup 记录，按正文现状修正：
+    //   - 新一代已启用（同摘要重新入库） -> reused，绝不删正文
+    //   - 正文已不在 -> content_released
+    //   - 元数据已删但正文仍在（unlink 前被杀） -> 补做 unlink 后置 content_released
+    // 因此重开仓库后即可查到真实的归零原因与实际清理状态。
+    reconcilePendingReclaims(db, layout.blobRoot);
   }
 
   if (!existed) {

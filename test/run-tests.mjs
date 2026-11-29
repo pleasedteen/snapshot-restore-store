@@ -87,6 +87,33 @@ function tryStats(repoDir) {
   }
 }
 
+/** 直接读原始 SQLite（不经过 openRepo，避免触发重开对账），用于观察中断态。 */
+function rawQuery(repoDir, sql) {
+  const res = spawnSync(
+    process.execPath,
+    ['--experimental-sqlite', '-e',
+      `const {DatabaseSync}=require('node:sqlite');
+       const db=new DatabaseSync(process.argv[1]);
+       process.stdout.write(JSON.stringify(db.prepare(process.argv[2]).all()));
+       db.close();`,
+      path.join(repoDir, 'meta.db'), sql,
+    ],
+    { encoding: 'utf8', env: { ...process.env, NODE_NO_WARNINGS: '1' }, timeout: 15000 },
+  );
+  if (res.status !== 0) return null;
+  try {
+    return JSON.parse(res.stdout);
+  } catch {
+    return null;
+  }
+}
+
+function reclaimJson(repoDir, sha) {
+  const r = snap(['reclaim', repoDir, sha, '--json']);
+  if (r.code !== 0) throw new Error(`reclaim 失败(${r.code}): ${r.stderr}`);
+  return JSON.parse(r.stdout).reclaim;
+}
+
 function tryTasks(repoDir) {
   try {
     const r = snap(['tasks', repoDir, '--json']);
@@ -431,6 +458,166 @@ snap(['archive', repoC, src1, 'kill-ver']);
 }
 
 sectionEnd('场景 C：强制退出续跑 / 撤版后接续 / 取消恢复释放引用');
+
+// ===========================================================================
+// 场景 D：按正文摘要查回收记录
+//   D1 逐文件交付：只有元数据变化仍是"待清理"，gc 后才是"正文已释放"
+//   D2 回收中断：重开仓库后能查到归零原因与实际清理状态
+//   D3 同摘要再次入库：两次记录按代次区分，复用不误删正文
+// ===========================================================================
+section('场景 D：按摘要查回收记录（逐文件交付 / 回收中断 / 同摘要再次入库）');
+
+// D1. 逐文件交付 + 待清理 vs 正文已释放
+{
+  const repoD = path.join(WORK, 'repo-d1');
+  const srcD = path.join(WORK, 'src-d1');
+  const CONTENT = 'reclaim d1 content ' + 'z'.repeat(300) + '\n';
+  writeFile(path.join(srcD, 'only.txt'), CONTENT);
+  const sha = sha256(CONTENT);
+  snap(['init', repoD]);
+  snap(['archive', repoD, srcD, 'only']);
+
+  check('未归零时查不到回收记录', reclaimJson(repoD, sha).summary.zeroed === false);
+
+  const target = path.join(WORK, 'd1-restore');
+  const r = snap(['restore', repoD, 'only', target]);
+  check('恢复逐文件交付成功', r.code === 0, r.stderr);
+  // 该摘要只有"可见版本 + 本次恢复 pending"两类引用；交付后恢复引用消失，
+  // 但版本仍可见 -> 还有有效引用，不应出现归零记录。
+  check('仍有可见版本引用时不记为归零', reclaimJson(repoD, sha).summary.zeroed === false);
+
+  snap(['remove', repoD, 'only']);
+  let rec = reclaimJson(repoD, sha);
+  check('撤版移除最后一条有效引用 -> 出现回收记录', rec.summary.zeroed === true);
+  check('记录精确指向撤版操作', rec.records[0].operation === 'remove' && rec.records[0].refKind === 'version');
+  check('仅元数据变化时状态为待清理', rec.records[0].status === 'pending_cleanup' && rec.summary.pendingCleanup === 1);
+  check('此时正文仍在库', rec.records[0].contentPresent === true);
+
+  snap(['gc', repoD]);
+  rec = reclaimJson(repoD, sha);
+  check('gc 后正文已释放', rec.records[0].status === 'content_released' && rec.records[0].contentPresent === false);
+  check('正文释放时间已记录', typeof rec.records[0].releasedAt === 'string' && rec.records[0].releasedAt.length > 0);
+  check('归零原因与操作在释放后仍可查', rec.records[0].cause === 'version_removed' && rec.records[0].operation === 'remove');
+}
+
+// D1b. 交付本身即移除最后一条有效引用（已撤下版本的任务继续交付）
+{
+  const repoD = path.join(WORK, 'repo-d1b');
+  const srcD = path.join(WORK, 'src-d1b');
+  const CONTENT = 'reclaim d1b delivered last ref ' + 'q'.repeat(200) + '\n';
+  writeFile(path.join(srcD, 'only.txt'), CONTENT);
+  writeFile(path.join(srcD, 'other.txt'), 'other ' + 'w'.repeat(200) + '\n');
+  const sha = sha256(CONTENT);
+  snap(['init', repoD]);
+  snap(['archive', repoD, srcD, 'v']);
+
+  // 先让恢复任务建立，并暂停在第 1 个文件之前，保证任务已登记 pending 引用
+  const flag = path.join(WORK, 'd1b.block');
+  fs.writeFileSync(flag, 'x');
+  const target = path.join(WORK, 'd1b-restore');
+  const hooks = JSON.stringify([{ event: 'restore:file', at: 1, blockFile: flag }]);
+  const child = snapSpawn(['restore', repoD, 'v', target], { SNAP_HOOKS: hooks });
+  const paused = await waitFor(() => (tryTasks(repoD) || []).some((t) => t.target_dir === target), 10000, 200);
+  check('恢复任务已建立并暂停（pending 引用存在）', paused);
+
+  snap(['remove', repoD, 'v']);
+  let rec = reclaimJson(repoD, sha);
+  check('撤版但恢复 pending 仍持引用 -> 暂不归零', rec.summary.zeroed === false);
+
+  fs.rmSync(flag);
+  const code = await new Promise((res) => child.on('exit', res));
+  check('撤版后已开始的恢复继续完成', code === 0);
+
+  rec = reclaimJson(repoD, sha);
+  check('逐文件交付移除最后一条有效引用后出现回收记录', rec.summary.zeroed === true);
+  check('记录指向恢复交付操作', rec.records[0].operation === 'restore' && rec.records[0].refKind === 'restore');
+  check('交付仅改元数据 -> 待清理（正文仍在）', rec.records[0].status === 'pending_cleanup' && rec.records[0].contentPresent === true);
+}
+
+// D2. 回收中断：元数据已归零、正文未删时进程被杀，重开仓库后状态自动修正
+{
+  const repoD = path.join(WORK, 'repo-d2');
+  const srcD = path.join(WORK, 'src-d2');
+  const CONTENT = 'reclaim d2 interrupted gc ' + 'k'.repeat(200) + '\n';
+  writeFile(path.join(srcD, 'only.txt'), CONTENT);
+  const sha = sha256(CONTENT);
+  snap(['init', repoD]);
+  snap(['archive', repoD, srcD, 'v']);
+  snap(['remove', repoD, 'v']);
+
+  const flag = path.join(WORK, 'd2.block');
+  fs.writeFileSync(flag, 'x');
+  const hooks = JSON.stringify([{ event: 'gc:before-unlink', at: 1, blockFile: flag }]);
+  const gcChild = snapSpawn(['gc', repoD], { SNAP_HOOKS: hooks });
+  const paused = await waitFor(() => {
+    // 必须等 gc 事务已提交（blob 元数据行已删）、正文尚未 unlink，才算真正暂停在
+    // "元数据已归零、正文未删"之间（remove 本身也会先落一条待清理记录）。
+    const rows = rawQuery(repoD, 'SELECT generation,status FROM reclaim_events');
+    const blobRows = rawQuery(repoD, 'SELECT COUNT(*) AS n FROM blobs');
+    const onDisk = fs.existsSync(path.join(repoD, 'blobs', sha.slice(0, 2), sha.slice(2)));
+    return (
+      rows &&
+      rows.length === 1 &&
+      rows[0].status === 'pending_cleanup' &&
+      blobRows &&
+      Number(blobRows[0].n) === 0 &&
+      onDisk
+    );
+  }, 10000, 100);
+  check('回收暂停在"元数据已归零、正文未删"之间', paused);
+  check('中断态下正文仍在盘上', fs.existsSync(path.join(repoD, 'blobs', sha.slice(0, 2), sha.slice(2))));
+
+  gcChild.kill('SIGKILL');
+  const gcExit = await new Promise((res) => gcChild.on('exit', res));
+  check('回收进程被 SIGKILL 结束', gcExit === null);
+  fs.rmSync(flag);
+
+  const rawRows = rawQuery(repoD, 'SELECT status FROM reclaim_events');
+  check('中断后数据库原始记录仍为待清理', rawRows && rawRows[0].status === 'pending_cleanup');
+
+  // 重开仓库（任意读命令都会走 openRepo）触发对账
+  const rec = reclaimJson(repoD, sha);
+  check('重开仓库后可查到归零原因', rec.records[0].cause === 'version_removed' && rec.records[0].operation === 'remove');
+  check('重开仓库对账后实际状态为正文已释放', rec.records[0].status === 'content_released');
+  check('对账补做 unlink，正文已不在盘上', !fs.existsSync(path.join(repoD, 'blobs', sha.slice(0, 2), sha.slice(2))));
+  check('重开仓库仍能查到移除最后有效引用的操作', rec.records[0].refKind === 'version');
+}
+
+// D3. 同摘要再次入库：两次记录按代次区分，中途复用不误删正文
+{
+  const repoD = path.join(WORK, 'repo-d3');
+  const srcA = path.join(WORK, 'src-d3-a');
+  const srcB = path.join(WORK, 'src-d3-b');
+  const CONTENT = 'reclaim d3 same digest ' + 'm'.repeat(200) + '\n';
+  writeFile(path.join(srcA, 'a.txt'), CONTENT);
+  writeFile(path.join(srcB, 'b.txt'), CONTENT);
+  const sha = sha256(CONTENT);
+  const blobPathD = path.join(repoD, 'blobs', sha.slice(0, 2), sha.slice(2));
+  snap(['init', repoD]);
+
+  snap(['archive', repoD, srcA, 'gen-one']);
+  snap(['remove', repoD, 'gen-one']);
+  let rec = reclaimJson(repoD, sha);
+  check('第一次归零只记 1 条（第 1 代）', rec.records.length === 1 && rec.records[0].generation === 1);
+
+  // 在回收前重新入库同摘要：内容应判定为复用而非释放
+  snap(['archive', repoD, srcB, 'gen-two']);
+  rec = reclaimJson(repoD, sha);
+  check('重新入库后旧记录标记为复用，不误删正文', rec.records.length === 1 && rec.records[0].status === 'reused' && rec.records[0].contentPresent === true);
+  check('同摘要复用后正文物理文件仍存在', fs.existsSync(blobPathD));
+
+  snap(['remove', repoD, 'gen-two']);
+  rec = reclaimJson(repoD, sha);
+  check('同摘要第二次归零生成第 2 代记录', rec.records.length === 2 && rec.records[1].generation === 2);
+  check('两次记录可区分不同入库批次', rec.records[0].status === 'reused' && rec.records[1].status === 'pending_cleanup');
+  check('查询结果给出最新代次', rec.summary.latestGeneration === 2);
+
+  snap(['gc', repoD]);
+  rec = reclaimJson(repoD, sha);
+  check('回收后第 2 代正文已释放，第 1 代仍记为复用', rec.records[1].status === 'content_released' && rec.records[0].status === 'reused');
+}
+
+sectionEnd('场景 D：按摘要查回收记录（逐文件交付 / 回收中断 / 同摘要再次入库）');
 
 // ---------------------------------------------------------------------------
 // 汇总

@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { recordZeroIfUnreferenced } from './reclaim';
 
 export interface VersionSummary {
   id: number;
@@ -30,6 +31,11 @@ export function listVersions(db: DatabaseSync): VersionSummary[] {
  * - 立刻标记 removed，版本列表隐藏、不能再发起该版本的新恢复
  * - 不删除任何 blob；内容释放完全交给后续回收按引用判定
  * - 已开始的恢复任务不受影响，可继续/接续执行
+ *
+ * 关键：撤版是"移除最后一条有效引用"的典型操作。在同一事务内，对本版本清单里
+ * 每个因撤版而失去该引用的摘要做定向可达性判断；若再无任何有效引用，就落一条
+ * pending_cleanup 归零记录（operation=remove），精确记录实际移除引用的操作。
+ * 此时仅元数据变化、正文仍在，只有后续回收 unlink 后才升级为 content_released。
  */
 export function removeVersion(db: DatabaseSync, version: string): VersionSummary {
   const row = db.prepare('SELECT id, status FROM versions WHERE version = ?').get(version) as
@@ -38,7 +44,31 @@ export function removeVersion(db: DatabaseSync, version: string): VersionSummary
   if (!row) throw new Error(`版本不存在: ${version}`);
   if (row.status === 'removed') throw new Error(`版本 ${version} 已经处于撤下状态`);
 
-  db.prepare("UPDATE versions SET status = 'removed' WHERE id = ?").run(row.id);
+  const hashes = (
+    db
+      .prepare("SELECT DISTINCT hash FROM files WHERE version_id = ? AND type = 'file' AND hash IS NOT NULL")
+      .all(row.id) as { hash: string }[]
+  ).map((r) => r.hash);
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare("UPDATE versions SET status = 'removed' WHERE id = ?").run(row.id);
+    for (const sha of hashes) {
+      recordZeroIfUnreferenced(db, sha, {
+        cause: 'version_removed',
+        operation: 'remove',
+        refKind: 'version',
+        refId: row.id,
+        refDetail: version,
+        detail: `撤下版本 ${version} 移除了最后一条有效引用（可见版本清单），仅元数据归零，正文待清理`,
+      });
+    }
+    db.prepare('COMMIT').run();
+  } catch (err) {
+    db.prepare('ROLLBACK').run();
+    throw err;
+  }
+
   const summary = db
     .prepare(
       `SELECT v.id, v.version, v.status, v.created_at AS createdAt,

@@ -6,6 +6,7 @@ import { RepoLayout } from './db';
 import { EntryRecord } from './types';
 import { blobPath, mkdirp, safeJoin, toRel } from './util';
 import { fire } from './hooks';
+import { activateGeneration } from './reclaim';
 
 /**
  * 递归遍历源目录，返回排序后的完整条目清单。
@@ -154,6 +155,8 @@ export async function archive(
   let blobCount = 0;
   let bytesStored = 0;
   const distinct = new Set<string>();
+  // 本次归档会新引用到的摘要；入库前物理正文是否已存在（用于"重新入库"代次对账）。
+  const contentPresentBefore = new Map<string, boolean>();
 
   for (const e of fileEntries) {
     // 测试钩子：可暂停在文件内容读写阶段（与回收并发验证用）。
@@ -161,6 +164,9 @@ export async function archive(
     const abs = safeJoin(absSource, e.rel);
     const sha = sha256File(abs);
     e.hash = sha;
+    if (!contentPresentBefore.has(sha)) {
+      contentPresentBefore.set(sha, fs.existsSync(blobPath(layout.blobRoot, sha)));
+    }
     ensureBlob(db, layout, sha, e.size, abs, versionId);
     distinct.add(sha);
     blobCount += 1;
@@ -187,6 +193,12 @@ export async function archive(
     ).run(versionId, versionId);
     db.prepare('DELETE FROM archive_staging WHERE version_id = ?').run(versionId);
     db.prepare("UPDATE versions SET status = 'visible', created_at = datetime('now') WHERE id = ?").run(versionId);
+
+    // 同摘要重新入库：推进代次；旧代若待清理，内容还在则标 reused（不得删正文）。
+    // 必须先推进代次、再判断是否有"归零"，避免把刚建立的引用误记为无引用。
+    for (const sha of distinct) {
+      activateGeneration(db, sha, contentPresentBefore.get(sha) ?? false);
+    }
     db.prepare('COMMIT').run();
   } catch (err) {
     db.prepare('ROLLBACK').run();

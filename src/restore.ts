@@ -14,6 +14,7 @@ import {
 import { blobPath, mkdirp, safeJoin } from './util';
 import { fire } from './hooks';
 import { runGc } from './gc';
+import { recordZeroIfUnreferenced } from './reclaim';
 
 interface FileRow {
   id: number;
@@ -171,8 +172,30 @@ function deliverOne(
     }
     fs.renameSync(tmp, dest);
     mark('delivered', null);
+    // 交付后该文件不再占用 pending 引用：若它是某摘要的最后一条有效引用，
+    // 在同一时刻落一条 pending_cleanup 记录，记录实际移除引用的操作。
+    if (f.type === 'file' && f.hash) zeroAfterDelivery(db, taskId, f.hash);
   } catch (err) {
     mark('corrupt', `交付异常: ${(err as Error).message}`);
+  }
+}
+
+/** 交付单个文件后，定向判断该摘要是否已归零并登记记录（写事务）。 */
+function zeroAfterDelivery(db: DatabaseSync, taskId: number, sha: string): void {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    recordZeroIfUnreferenced(db, sha, {
+      cause: 'restore_delivered_last_ref',
+      operation: 'restore',
+      refKind: 'restore',
+      refId: taskId,
+      refDetail: `恢复任务 #${taskId}`,
+      detail: `恢复任务 #${taskId} 交付该文件后移除了最后一条有效引用（未交付恢复），仅元数据归零，正文待清理`,
+    });
+    db.prepare('COMMIT').run();
+  } catch (err) {
+    db.prepare('ROLLBACK').run();
+    throw err;
   }
 }
 
@@ -258,12 +281,29 @@ export function cancelRestore(db: DatabaseSync, taskId: number): RestoreProgress
   if (task.state !== 'active') {
     throw new Error(`任务 #${taskId} 状态为 ${task.state}，无需取消`);
   }
+  const pendingHashes = (
+    db
+      .prepare("SELECT DISTINCT hash FROM restore_files WHERE task_id = ? AND status = 'pending' AND type = 'file' AND hash IS NOT NULL")
+      .all(taskId) as { hash: string }[]
+  ).map((r) => r.hash);
+
   db.exec('BEGIN IMMEDIATE');
   try {
     db.prepare("DELETE FROM restore_files WHERE task_id = ? AND status = 'pending'").run(taskId);
     db.prepare("UPDATE restore_tasks SET state = 'cancelled', updated_at = datetime('now') WHERE id = ?").run(
       taskId,
     );
+    // 取消释放了这些摘要的 pending 引用；若已无其他有效引用，落一条归零记录。
+    for (const sha of pendingHashes) {
+      recordZeroIfUnreferenced(db, sha, {
+        cause: 'restore_cancelled_last_ref',
+        operation: 'cancel',
+        refKind: 'restore',
+        refId: taskId,
+        refDetail: `恢复任务 #${taskId}`,
+        detail: `取消恢复任务 #${taskId} 移除了最后一条有效引用（未交付恢复），仅元数据归零，正文待清理`,
+      });
+    }
     db.prepare('COMMIT').run();
   } catch (err) {
     db.prepare('ROLLBACK').run();

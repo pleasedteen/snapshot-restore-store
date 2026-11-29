@@ -8,6 +8,7 @@ import {
 } from './restore';
 import { listVersions, removeVersion, repoStats } from './versions';
 import { runGc } from './gc';
+import { queryReclaim } from './reclaim';
 import { assertValidVersion, humanBytes } from './util';
 import { DatabaseSync } from 'node:sqlite';
 import { RepoLayout } from './db';
@@ -56,6 +57,11 @@ const HELP = `snap — 本地构建产物快照库
 
   snap gc <repo>
       依据元数据回收无引用内容（可见版本/归档暂存/未交付恢复引用的内容保留）。
+
+  snap reclaim <repo> <sha256>
+      按正文摘要（64 位 sha256）查询回收记录：归零原因、实际移除最后一条有效
+      引用的操作、待清理/正文已释放状态；同摘要多次入库按代次区分。
+      只读元数据，不读取正文、不扫描其他摘要的历史。
 
   snap stats <repo>
       查看仓库元数据统计。
@@ -255,6 +261,52 @@ function cmdStats(ctx: CliContext, args: string[]): void {
   emit(ctx, '', { stats: s });
 }
 
+const STATUS_LABEL: Record<string, string> = {
+  pending_cleanup: '待清理',
+  content_released: '正文已释放',
+  reused: '已复用（未释放）',
+};
+
+function cmdReclaim(ctx: CliContext, args: string[]): void {
+  if (args.length !== 1) fail('用法: snap reclaim <repo> <sha256>');
+  const sha = args[0].toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(sha)) fail('摘要必须是 64 位十六进制 sha256');
+  const r = queryReclaim(ctx.db, ctx.layout.blobRoot, sha);
+
+  if (ctx.json) {
+    emit(ctx, '', { reclaim: r });
+    return;
+  }
+
+  const lines: string[] = [];
+  lines.push(`摘要: ${r.digest}`);
+  if (!r.summary.zeroed) {
+    lines.push('未找到回收记录（该摘要从未归零，或不属于本仓库）。');
+    process.stdout.write(lines.join('\n') + '\n');
+    return;
+  }
+  lines.push(
+    `记录 ${r.records.length} 条 | 待清理 ${r.summary.pendingCleanup} | 正文已释放 ${r.summary.contentReleased} | 已复用 ${r.summary.reused} | 当前代次 ${r.summary.latestGeneration}`,
+  );
+  for (const rec of r.records) {
+    lines.push('');
+    lines.push(`第 ${rec.generation} 代  大小 ${humanBytes(rec.size)}`);
+    const label = STATUS_LABEL[rec.status] ?? rec.status;
+    const actual = rec.status === 'pending_cleanup' ? STATUS_LABEL[rec.actualStatus] : label;
+    const drift = rec.actualStatus !== rec.status ? `（实际：${actual}）` : '';
+    lines.push(`  状态: ${label}${drift}`);
+    lines.push(`  归零原因: ${rec.cause}（${rec.detail}）`);
+    lines.push(
+      `  实际移除最后一条有效引用的操作: ${rec.operation}` +
+        (rec.refKind ? ` [${rec.refKind}#${rec.refId} ${rec.refDetail ?? ''}]` : ''),
+    );
+    lines.push(`  元数据归零时间: ${rec.zeroedAt}`);
+    lines.push(`  正文释放时间: ${rec.releasedAt ?? '—'}`);
+    lines.push(`  正文当前在库: ${rec.contentPresent ? '是' : '否'}`);
+  }
+  process.stdout.write(lines.join('\n') + '\n');
+}
+
 export async function main(argv: string[]): Promise<number> {
   const args = argv.filter((a) => a !== '--json');
   const json = argv.includes('--json');
@@ -305,6 +357,9 @@ export async function main(argv: string[]): Promise<number> {
         return 0;
       case 'gc':
         await cmdGc(ctx, rest);
+        return 0;
+      case 'reclaim':
+        cmdReclaim(ctx, rest);
         return 0;
       case 'stats':
         cmdStats(ctx, rest);
