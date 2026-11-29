@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { CapacityInfo, capacityInfo } from './capacity';
 
 export interface VersionSummary {
   id: number;
@@ -56,6 +57,7 @@ export interface RepoStats {
   blobBytes: number;
   activeRestores: number;
   stagingRefs: number;
+  capacity: CapacityInfo;
 }
 
 /** 仓库统计（测试夹具与排障用，只读元数据）。 */
@@ -76,5 +78,6 @@ export function repoStats(db: DatabaseSync): RepoStats {
     blobBytes: Number(blobRow.s),
     activeRestores: count("SELECT COUNT(*) AS n FROM restore_tasks WHERE state='active'"),
     stagingRefs: count('SELECT COUNT(*) AS n FROM archive_staging'),
+    capacity: capacityInfo(db),
   };
 }

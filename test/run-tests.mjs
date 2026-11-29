@@ -158,6 +158,17 @@ function countBlobFiles(repo) {
   return n;
 }
 
+/** 正文占用（字节）：所有 blobs 行 size 之和，含暂存中尚未发布的内容。 */
+function usedBytes(repoDir) {
+  return snapJson(['stats', repoDir]).json.stats.capacity.usedBytes;
+}
+function capInfo(repoDir) {
+  return snapJson(['stats', repoDir]).json.stats.capacity;
+}
+function stagingRefs(repoDir) {
+  return snapJson(['stats', repoDir]).json.stats.stagingRefs;
+}
+
 // ---------------------------------------------------------------------------
 // 夹具：构建两个产物目录 v1 / v2（含同内容文件、独有文件、符号链接、空目录）
 // ---------------------------------------------------------------------------
@@ -431,6 +442,220 @@ snap(['archive', repoC, src1, 'kill-ver']);
 }
 
 sectionEnd('场景 C：强制退出续跑 / 撤版后接续 / 取消恢复释放引用');
+
+// ===========================================================================
+// 场景 D：可选的正文容量上限
+// ===========================================================================
+section('场景 D：正文容量上限（旧仓库兼容 / 并发封顶 / 复用 / 回收 / 强杀 / 暂停）');
+
+// D-0. 未启用容量的旧仓库完全沿用原有行为（允许无限归档，无容量拒绝）。
+{
+  const repoD0 = path.join(WORK, 'repo-d0-legacy');
+  snap(['init', repoD0]);
+  const info = capInfo(repoD0);
+  check('未设置上限的仓库：capacity.enabled=false，limit=null', info.enabled === false && info.limitBytes === null);
+  // 造 ~20KB 正文，远超任何小上限；未启用时不应被拒。
+  const big = path.join(WORK, 'd0-big');
+  writeFile(path.join(big, 'big.bin'), 'Z'.repeat(20000));
+  const r0 = snap(['archive', repoD0, big, 'legacy-big']);
+  check('未启用容量：远超上限也能正常归档', r0.code === 0, r0.stderr);
+  check('未启用容量：stats 中 capacity.enabled=false', capInfo(repoD0).enabled === false);
+
+  // 旧库升级：老库没有 repo_meta 行，直接设置上限即可启用。
+  const rSet = snap(['capacity', repoD0, '100K']);
+  check('可为旧仓库补设上限（100K）', rSet.code === 0 && capInfo(repoD0).limitBytes === 102400, rSet.stderr);
+}
+
+// D-1. 并发归档：合计始终不超上限；放不下的被明确拒绝，不留下半版。
+{
+  const repoD1 = path.join(WORK, 'repo-d1-concurrent');
+  snap(['init', repoD1]);
+  // 上限 10000；每个归档 3×2000=6000 字节，两个归档合计 12000 必然放不下。
+  snap(['capacity', repoD1, String(10000)]);
+
+  const mkSrc = (ch) => {
+    const d = path.join(WORK, `d1-${ch}`);
+    // 每个文件恰 2000 字节且内容互不相同（避免去重把块数压到 1）。
+    for (let i = 0; i < 3; i += 1) writeFile(path.join(d, `${ch}${i}.bin`), String(i) + ch.repeat(1999));
+    return d;
+  };
+  // A 暂停在第 1 个文件前（尚未登记任何块）；B 暂时不暂停。
+  // 先启动 A 并在其暂停点之前确认它已开始，再启动 B 并让它独占登记 3 个块（6000），
+  // 然后解除 A：A 尝试继续，最终因放不下而被拒。
+  const flagA = path.join(WORK, 'd1-a.block');
+  fs.writeFileSync(flagA, 'x');
+  const a = snapSpawn(['archive', repoD1, mkSrc('A'), 'arch-A'], {
+    SNAP_HOOKS: JSON.stringify([{ event: 'archive:file', at: 1, blockFile: flagA }]),
+  });
+  const aStarted = await waitFor(() => (tryStats(repoD1)?.versions.staging ?? 0) >= 1, 10000, 100);
+  check('归档 A 已建出暂存版本并暂停', aStarted);
+
+  // B 与 A 重叠运行；B 无暂停，登记 6000 字节后发布。
+  const b = snapSpawn(['archive', repoD1, mkSrc('B'), 'arch-B']);
+  const bCode = await new Promise((res) => b.on('exit', res));
+  check('归档 B 在 A 暂存期间完整发布', bCode === 0, String(bCode));
+  check('B 发布后已存正文 6000、不超过上限', capInfo(repoD1).usedBytes === 6000, JSON.stringify(capInfo(repoD1)));
+
+  // 解除 A：它只剩 4000 空间放不下 6000，应在某个块被拒并回滚。
+  fs.rmSync(flagA);
+  const aCode = await new Promise((res) => a.on('exit', res));
+  check('并发归档 A 因容量被拒（退出码 3）', aCode === 3, String(aCode));
+  const st = capInfo(repoD1);
+  check('并发结束后已存正文始终不超过上限', st.usedBytes <= 10000, JSON.stringify(st));
+  check('只保留完整发布版本 B 的正文（6000）', st.usedBytes === 6000, JSON.stringify(st));
+  const visible = snapJson(['list', repoD1]).json.versions.map((v) => v.version);
+  check('被拒的 A 未在列表留下半版（只有 B 可见）', JSON.stringify(visible) === JSON.stringify(['arch-B']), JSON.stringify(visible));
+  check('被拒归档未留下 staging 残留', (tryStats(repoD1)?.versions.staging ?? 0) === 0);
+  check('被拒归档未留下暂存正文额度', (tryStats(repoD1)?.capacity.stagingBytes ?? -1) === 0);
+}
+
+// D-2. 复用已有正文不额外占额度；满额时纯复用归档仍可发布并完整恢复。
+{
+  const repoD2 = path.join(WORK, 'repo-d2-reuse');
+  const s = path.join(WORK, 'd2-src');
+  writeFile(path.join(s, 'one.txt'), 'p'.repeat(3000));
+  writeFile(path.join(s, 'two.txt'), 'q'.repeat(3000)); // 合计 6000
+  snap(['init', repoD2]);
+  snap(['capacity', repoD2, String(6000)]);
+  const r = snap(['archive', repoD2, s, 'full']);
+  check('归档恰好填满上限成功', r.code === 0, r.stderr);
+  check('已存正文达到上限', capInfo(repoD2).usedBytes === 6000);
+
+  // 同样的内容，新版本名：纯复用，不占新额度，应成功。
+  const r2 = snap(['archive', repoD2, s, 'full-reuse']);
+  check('满额时纯复用归档仍可发布', r2.code === 0, r2.stderr);
+  check('纯复用未增加已存正文', capInfo(repoD2).usedBytes === 6000);
+  check('stats.stagingBytes 反映暂存中的正文', capInfo(repoD2).stagingBytes === 0);
+
+  const rest = path.join(WORK, 'd2-restore');
+  const rr = snap(['restore', repoD2, 'full-reuse', rest]);
+  check('满额发布的复用版本可完整恢复', rr.code === 0 && rr.stdout.includes('整版恢复完整'), rr.stderr);
+  check('复用版本恢复内容正确', read(path.join(rest, 'one.txt')) === 'p'.repeat(3000));
+}
+
+// D-3. 空间不足：先回收无引用正文；仍不足则明确拒绝发布，不留下半版。
+{
+  const repoD3 = path.join(WORK, 'repo-d3-reclaim');
+  const base = path.join(WORK, 'd3-base');
+  writeFile(path.join(base, 'base.txt'), 'b'.repeat(4000));
+  snap(['init', repoD3]);
+  snap(['capacity', repoD3, String(6000)]);
+  snap(['archive', repoD3, base, 'base']); // 已用 4000，剩余 2000
+
+  // 需要再存 3000 -> 先回收（base 可见，仍引用 -> 回收不掉）-> 仍不足 -> 拒绝
+  const over = path.join(WORK, 'd3-over');
+  writeFile(path.join(over, 'over.txt'), 'o'.repeat(3000));
+  const r = snap(['archive', repoD3, over, 'over']);
+  check('空间不足且回收后仍不够：明确拒绝（退出码 3）', r.code === 3 && r.stderr.includes('容量不足'), `${r.code} ${r.stderr}`);
+  check('拒绝后版本不可见（无半版）', !snap(['list', repoD3]).stdout.includes('over'));
+  check('拒绝后已存正文未增加', capInfo(repoD3).usedBytes === 4000);
+  check('拒绝后无 staging 残留', (tryStats(repoD3)?.versions.staging ?? 0) === 0);
+
+  // 撤下 base，使其内容无引用，再归档 over：归档内先回收 -> 放得下 -> 成功
+  snap(['remove', repoD3, 'base']);
+  const r2 = snap(['archive', repoD3, over, 'over']);
+  check('撤版后空间不足时先回收无引用正文，归档成功', r2.code === 0, r2.stderr);
+  check('回收后仅保留新归档正文', capInfo(repoD3).usedBytes === 3000);
+}
+
+// D-4. 归档暂停时 GC 仍须完成，并保留有效暂存正文；撤版后仍待交付的正文保留。
+{
+  const repoD4 = path.join(WORK, 'repo-d4-gc');
+  const s = path.join(WORK, 'd4-src');
+  writeFile(path.join(s, 'a.txt'), 'A'.repeat(1000));
+  writeFile(path.join(s, 'b.txt'), 'B'.repeat(1000));
+  snap(['init', repoD4]);
+  snap(['capacity', repoD4, String(10000)]);
+  snap(['archive', repoD4, s, 'base']);
+
+  // 归档暂停在内容读写阶段时并发 GC：GC 必须完成，且暂存正文不被回收。
+  const flag = path.join(WORK, 'd4.block');
+  fs.writeFileSync(flag, 'x');
+  const s2 = path.join(WORK, 'd4-src2');
+  writeFile(path.join(s2, 'c.txt'), 'C'.repeat(1500));
+  writeFile(path.join(s2, 'd.txt'), 'D'.repeat(1500));
+  const arch = snapSpawn(['archive', repoD4, s2, 'paused'], { SNAP_HOOKS: JSON.stringify([{ event: 'archive:file', at: 2, blockFile: flag }]) });
+  const paused = await waitFor(() => stagingRefs(repoD4) >= 1, 10000, 100);
+  check('归档暂停在内容读写阶段', paused);
+  const gc = snapJson(['gc', repoD4]);
+  check('归档暂停时回收仍完成', gc.json.keptBlobs !== undefined);
+  check('回收未删除任何暂存正文', gc.json.deletedBlobs === 0, JSON.stringify(gc.json));
+  const st = capInfo(repoD4);
+  check('暂存正文仍计入已存（额度有效占用）', st.stagingBytes === 1500, JSON.stringify(st));
+  fs.rmSync(flag);
+  const ac = await new Promise((res) => arch.on('exit', res));
+  check('暂停的归档解除后完成', ac === 0);
+  const rest = path.join(WORK, 'd4-restore');
+  const rr = snap(['restore', repoD4, 'paused', rest]);
+  check('暂停归档的产物可完整恢复（暂存正文完好）', rr.code === 0, rr.stderr);
+
+  // 撤版后仍待交付的正文：恢复暂停 -> 撤版 -> GC 必须保留 pending 内容。
+  const target = path.join(WORK, 'd4-rest');
+  const rflag = path.join(WORK, 'd4-r.block');
+  fs.writeFileSync(rflag, 'x');
+  const rs = snapSpawn(['restore', repoD4, 'base', target], { SNAP_HOOKS: JSON.stringify([{ event: 'restore:file', at: 2, blockFile: rflag }]) });
+  const rpaused = await waitFor(() => {
+    const t = (tryTasks(repoD4) || []).find((x) => x.target_dir === target);
+    return t && Number(t.delivered) >= 1 && Number(t.pending) >= 1;
+  }, 10000, 100);
+  check('恢复暂停（部分已交付、仍有 pending）', rpaused);
+  snap(['remove', repoD4, 'base']);
+  const usedBefore = capInfo(repoD4).usedBytes;
+  const gc2 = snapJson(['gc', repoD4]);
+  const pendingKept = (tryTasks(repoD4) || []).find((x) => x.target_dir === target);
+  check('撤版后恢复任务仍为 active 且尚有 pending', pendingKept && pendingKept.state === 'active' && Number(pendingKept.pending) >= 1);
+  // 已交付的 a.txt 内容（版本已撤下、无其他引用）可回收；仍 pending 的 b.txt 内容必须保留物理 blob。
+  check('撤版后回收已交付且无引用的正文', !blobExists(repoD4, 'A'.repeat(1000)), 'a.txt 应被回收');
+  check('撤版后回收保留仍待交付的正文物理文件', blobExists(repoD4, 'B'.repeat(1000)), 'b.txt 必须保留');
+  check('撤版后回收完成', gc2.json.keptBlobs !== undefined && usedBefore >= capInfo(repoD4).usedBytes);
+  fs.rmSync(rflag);
+  const rc = await new Promise((res) => rs.on('exit', res));
+  check('撤版后接续的恢复仍能完整交付 pending 正文', rc === 0, String(rc));
+  check('接续后 b.txt 内容正确', read(path.join(target, 'b.txt')) === 'B'.repeat(1000));
+}
+
+// D-5. 归档被强杀后重开仓库：释放废弃额度，保留其他运行中归档的有效占用。
+{
+  const repoD5 = path.join(WORK, 'repo-d5-kill');
+  snap(['init', repoD5]);
+  snap(['capacity', repoD5, String(100000)]);
+
+  const mkSrc = (ch) => {
+    const d = path.join(WORK, `d5-${ch}`);
+    // 每个文件恰 2000 字节且内容互不相同。
+    for (let i = 0; i < 3; i += 1) writeFile(path.join(d, `${ch}${i}.bin`), String(i) + ch.repeat(1999));
+    return d;
+  };
+  const flagKilled = path.join(WORK, 'd5-killed.block');
+  const flagLive = path.join(WORK, 'd5-live.block');
+  fs.writeFileSync(flagKilled, 'x');
+  fs.writeFileSync(flagLive, 'x');
+  // 被杀归档暂停在第 2 个文件（已登记 1 个 2000 字节暂存块）。
+  const killed = snapSpawn(['archive', repoD5, mkSrc('K'), 'killed'], { SNAP_HOOKS: JSON.stringify([{ event: 'archive:file', at: 2, blockFile: flagKilled }]) });
+  const live = snapSpawn(['archive', repoD5, mkSrc('L'), 'live'], { SNAP_HOOKS: JSON.stringify([{ event: 'archive:file', at: 2, blockFile: flagLive }]) });
+  const staged = await waitFor(() => stagingRefs(repoD5) >= 2, 10000, 100);
+  check('两个归档都已登记暂存正文', staged);
+  const before = capInfo(repoD5);
+  check('两归档暂存正文合计为占用（各 1 个 2000 字节块）', before.stagingBytes === 4000, JSON.stringify(before));
+
+  killed.kill('SIGKILL');
+  await new Promise((res) => killed.on('exit', res));
+
+  // 重开仓库（任意 CLI 调用都会触发 openRepo 的废弃清理）：
+  // 被杀归档的额度应释放，仍存活的 live 归档占用（2000 字节）保留。
+  const after = capInfo(repoD5);
+  check('重开仓库释放被强杀归档的废弃额度', after.stagingBytes === 2000 && after.usedBytes === 2000, JSON.stringify(after));
+  check('重开仓库保留其他运行中归档的有效占用', after.usedBytes === 2000);
+
+  fs.rmSync(flagLive);
+  const liveCode = await new Promise((res) => live.on('exit', res));
+  check('存活归档未受影响，正常完成', liveCode === 0);
+  check('最终仅保留存活版本正文（3×2000）', capInfo(repoD5).usedBytes === 6000, JSON.stringify(capInfo(repoD5)));
+  check('被强杀版本不可见', !snap(['list', repoD5]).stdout.includes('killed'));
+  check('存活版本可见', snap(['list', repoD5]).stdout.includes('live'));
+}
+
+sectionEnd('场景 D：正文容量上限（旧仓库兼容 / 并发封顶 / 复用 / 回收 / 强杀 / 暂停）');
 
 // ---------------------------------------------------------------------------
 // 汇总

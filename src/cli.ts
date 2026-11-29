@@ -1,5 +1,5 @@
 import { closeRepo, openRepo } from './db';
-import { archive } from './archive';
+import { archive, CapacityExceededError } from './archive';
 import {
   cancelRestore,
   getProgress,
@@ -8,6 +8,7 @@ import {
 } from './restore';
 import { listVersions, removeVersion, repoStats } from './versions';
 import { runGc } from './gc';
+import { capacityInfo, setCapacityLimit } from './capacity';
 import { assertValidVersion, humanBytes } from './util';
 import { DatabaseSync } from 'node:sqlite';
 import { RepoLayout } from './db';
@@ -57,12 +58,19 @@ const HELP = `snap — 本地构建产物快照库
   snap gc <repo>
       依据元数据回收无引用内容（可见版本/归档暂存/未交付恢复引用的内容保留）。
 
+  snap capacity <repo> [<limit>]
+      查看正文容量上限与占用；给出 <limit> 则设置上限（字节数，支持 K/M/G 后缀）。
+      仅设置了上限的仓库启用容量约束；旧仓库未设置时沿用原有行为。
+      设为 0 或 off 可关闭上限。
+
   snap stats <repo>
       查看仓库元数据统计。
 
 通用选项:
   --json    以 JSON 输出（便于脚本处理）
   -h, --help 显示本帮助
+
+退出码: 成功 0；运行/用法错误 1；恢复整版未完成（有损坏文件）2；归档因正文容量不足被拒绝 3。
 `;
 
 function emit(ctx: { json: boolean }, text: string, payload: unknown): void {
@@ -98,6 +106,7 @@ async function cmdArchive(ctx: CliContext, args: string[]): Promise<void> {
       `归档完成: ${version}`,
       `  条目数: ${r.entryCount}（文件 ${r.blobCount}，去重后内容块 ${r.uniqueBlobs}）`,
       `  源数据量: ${humanBytes(r.bytesStored)}`,
+      `  新增正文: ${humanBytes(r.bytesNew)}（复用已有正文不占额度）`,
       `  版本现已可见，可用于恢复。\n`,
     ].join('\n'),
     { ok: true, command: 'archive', version, ...r },
@@ -235,8 +244,7 @@ function cmdRemove(ctx: CliContext, args: string[]): void {
   );
 }
 
-async function cmdGc(ctx: CliContext, args: string[]): Promise<void> {
-  if (args.length !== 0) fail('gc 不接受额外参数');
+async function cmdGc(ctx: CliContext, args: string[]): Promise<void> {  if (args.length !== 0) fail('gc 不接受额外参数');
   const r = await runGc(ctx.db, ctx.layout);
   emit(
     ctx,
@@ -246,6 +254,46 @@ async function cmdGc(ctx: CliContext, args: string[]): Promise<void> {
       `  释放空间: ${humanBytes(r.bytesFreed)}`,
     ].join('\n') + '\n',
     { ok: true, command: 'gc', ...r },
+  );
+}
+
+/** 解析容量参数：纯字节数，或带 K/M/G（1024 进制，可选 B 后缀）。 */
+function parseBytes(raw: string): number | null {
+  const s = raw.trim().toLowerCase();
+  if (s === 'off' || s === 'none' || s === '0') return null;
+  const m = /^(\d+)([kmg])?b?$/.exec(s);
+  if (!m) throw new Error(`非法容量值（字节数或 123K/4M/2G）: ${raw}`);
+  const mult = m[2] === 'k' ? 1024 : m[2] === 'm' ? 1024 ** 2 : m[2] === 'g' ? 1024 ** 3 : 1;
+  const n = Number(m[1]) * mult;
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`容量值必须为正: ${raw}`);
+  return n;
+}
+
+function capacityView(db: DatabaseSync) {
+  const info = capacityInfo(db);
+  return {
+    ...info,
+    limitHuman: info.limitBytes === null ? null : humanBytes(info.limitBytes),
+    usedHuman: humanBytes(info.usedBytes),
+    freeHuman: info.freeBytes === null ? null : humanBytes(info.freeBytes),
+    stagingHuman: humanBytes(info.stagingBytes),
+  };
+}
+
+function cmdCapacity(ctx: CliContext, args: string[]): void {
+  if (args.length > 1) fail('用法: snap capacity <repo> [<limit>]');
+  if (args.length === 1) {
+    const limit = parseBytes(args[0]);
+    setCapacityLimit(ctx.db, limit);
+  }
+  const view = capacityView(ctx.db);
+  emit(
+    ctx,
+    view.enabled
+      ? `正文容量: 上限 ${view.limitHuman}，已用 ${view.usedHuman}（其中暂存 ${view.stagingHuman}），` +
+          `剩余 ${view.freeHuman}\n`
+      : '正文容量: 未启用（沿用原有行为）\n',
+    { capacity: view },
   );
 }
 
@@ -306,6 +354,10 @@ export async function main(argv: string[]): Promise<number> {
       case 'gc':
         await cmdGc(ctx, rest);
         return 0;
+      case 'capacity':
+      case 'quota':
+        cmdCapacity(ctx, rest);
+        return 0;
       case 'stats':
         cmdStats(ctx, rest);
         return 0;
@@ -314,6 +366,11 @@ export async function main(argv: string[]): Promise<number> {
         return 1;
     }
   } catch (err) {
+    if (err instanceof CapacityExceededError) {
+      // 明确拒绝发布：版本不可见、仓库保持原状（不会留下半版）。
+      process.stderr.write(`错误: 归档被拒绝（未发布）: ${err.message}\n`);
+      return 3;
+    }
     fail((err as Error).message);
   } finally {
     closeRepo(db);
