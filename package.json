@@ -9,7 +9,9 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "node test/run-tests.mjs",
+    "test:tidy": "node test/run-history-tidy.mjs",
     "verify": "npm run build && node test/run-tests.mjs",
+    "verify:tidy": "npm run build && node test/run-history-tidy.mjs",
     "start": "node bin/snap.js help"
   },
   "devDependencies": {

@@ -56,6 +56,12 @@ export interface RepoStats {
   blobBytes: number;
   activeRestores: number;
   stagingRefs: number;
+  history: {
+    segments: number;
+    manifestVersions: number;
+    recordTasks: number;
+    segmentBytes: number;
+  };
 }
 
 /** 仓库统计（测试夹具与排障用，只读元数据）。 */
@@ -66,6 +72,9 @@ export function repoStats(db: DatabaseSync): RepoStats {
     n: number | bigint;
     s: number | bigint;
   };
+  const segRow = db
+    .prepare('SELECT COUNT(*) AS n, COALESCE(SUM(bytes),0) AS s FROM history_segments')
+    .get() as { n: number | bigint; s: number | bigint };
   return {
     versions: {
       visible: count("SELECT COUNT(*) AS n FROM versions WHERE status='visible'"),
@@ -76,5 +85,11 @@ export function repoStats(db: DatabaseSync): RepoStats {
     blobBytes: Number(blobRow.s),
     activeRestores: count("SELECT COUNT(*) AS n FROM restore_tasks WHERE state='active'"),
     stagingRefs: count('SELECT COUNT(*) AS n FROM archive_staging'),
+    history: {
+      segments: Number(segRow.n),
+      manifestVersions: count('SELECT COUNT(*) AS n FROM history_manifest_versions'),
+      recordTasks: count('SELECT COUNT(*) AS n FROM history_record_tasks'),
+      segmentBytes: Number(segRow.s),
+    },
   };
 }

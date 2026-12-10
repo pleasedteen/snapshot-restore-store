@@ -6,6 +6,8 @@ import { mkdirp } from './util';
 export const DB_FILE = 'meta.db';
 export const BLOB_DIR = 'blobs';
 export const TMP_DIR = 'tmp';
+export const HISTORY_DIR = 'history';
+export const SEGMENT_DIR = 'segments';
 
 const SCHEMA = `
 PRAGMA journal_mode = WAL;
@@ -76,6 +78,39 @@ CREATE TABLE IF NOT EXISTS restore_files (
   UNIQUE (task_id, rel)
 );
 CREATE INDEX IF NOT EXISTS idx_rfiles_task ON restore_files(task_id, status);
+
+-- 整理（history compaction）产物登记：
+-- 撤版版本的完整清单 / 终态恢复任务的逐文件记录被压缩为 segment 文件
+-- （history/segments/*.br，brotli+JSON），登记在下表；覆盖关系见
+-- history_manifest_versions / history_record_tasks。
+-- 旧的 files / restore_files 明细行在 segment 登记提交后才分块删除，
+-- 因此任意时刻强停都能从"主表 + segment"两侧中的完整一侧恢复读取。
+CREATE TABLE IF NOT EXISTS history_segments (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind         TEXT NOT NULL CHECK (kind IN ('manifests','records')),
+  file         TEXT NOT NULL UNIQUE,
+  encoding     TEXT NOT NULL DEFAULT 'brotli-json',
+  checksum     TEXT NOT NULL,
+  bytes        INTEGER NOT NULL,
+  item_count   INTEGER NOT NULL DEFAULT 0,
+  created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS history_manifest_versions (
+  version_id   INTEGER PRIMARY KEY REFERENCES versions(id) ON DELETE CASCADE,
+  segment_id   INTEGER NOT NULL REFERENCES history_segments(id) ON DELETE CASCADE,
+  entry_count  INTEGER NOT NULL,
+  file_count   INTEGER NOT NULL,
+  rel_bytes    INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_hmv_segment ON history_manifest_versions(segment_id);
+
+CREATE TABLE IF NOT EXISTS history_record_tasks (
+  task_id      INTEGER PRIMARY KEY REFERENCES restore_tasks(id) ON DELETE CASCADE,
+  segment_id   INTEGER NOT NULL REFERENCES history_segments(id) ON DELETE CASCADE,
+  file_count   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_hrt_segment ON history_record_tasks(segment_id);
 `;
 
 export interface RepoLayout {
@@ -83,6 +118,8 @@ export interface RepoLayout {
   dbPath: string;
   blobRoot: string;
   tmpRoot: string;
+  historyRoot: string;
+  segmentRoot: string;
 }
 
 /**
@@ -94,14 +131,19 @@ export interface RepoLayout {
  */
 export function openRepo(root: string): { db: DatabaseSync; layout: RepoLayout } {
   mkdirp(root);
+  const historyRoot = path.join(root, HISTORY_DIR);
+  const segmentRoot = path.join(historyRoot, SEGMENT_DIR);
   const layout: RepoLayout = {
     root: path.resolve(root),
     dbPath: path.join(root, DB_FILE),
     blobRoot: path.join(root, BLOB_DIR),
     tmpRoot: path.join(root, TMP_DIR),
+    historyRoot,
+    segmentRoot,
   };
   mkdirp(layout.blobRoot);
   mkdirp(layout.tmpRoot);
+  mkdirp(layout.segmentRoot);
 
   const existed = fs.existsSync(layout.dbPath);
   const db = new DatabaseSync(layout.dbPath);

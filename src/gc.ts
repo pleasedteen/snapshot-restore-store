@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { RepoLayout } from './db';
 import { GcReport } from './types';
@@ -77,12 +78,23 @@ export async function runGc(db: DatabaseSync, layout: RepoLayout): Promise<GcRep
 
   // 物理文件在事务外删除：元数据先落盘，unlink 失败也只留下孤儿文件，
   // 下一轮回收或 doctor 可清理，不会破坏引用一致性。
+  const shardDirs = new Set<string>();
   for (const b of stale) {
     const p = blobPath(layout.blobRoot, b.sha256);
+    shardDirs.add(path.dirname(p));
     try {
       fs.unlinkSync(p);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
+  }
+  // 清理被掏空的 xx/ 分桶目录（并发归档可能正往同一分桶写入，rmdir 非空会
+  // 报 ENOTEMPTY，忽略即可），避免回收后留下大量空目录残留。
+  for (const d of shardDirs) {
+    try {
+      fs.rmdirSync(d);
+    } catch {
+      /* 目录非空或已不存在：正常 */
     }
   }
   report.keptBlobs = report.scannedBlobs - report.deletedBlobs;

@@ -1,13 +1,21 @@
+/**
+ * CLI 入口与命令分发（snap）。
+ */
+import * as path from 'node:path';
 import { closeRepo, openRepo } from './db';
 import { archive } from './archive';
 import {
   cancelRestore,
   getProgress,
+  listVersionEntries,
+  restoreFromEntries,
   runRestore,
   startRestore,
 } from './restore';
 import { listVersions, removeVersion, repoStats } from './versions';
-import { runGc } from './gc';
+import { runReclaim } from './reclaim';
+import { HistoryIndex } from './history';
+import type { HistoryRow } from './history';
 import { assertValidVersion, humanBytes } from './util';
 import { DatabaseSync } from 'node:sqlite';
 import { RepoLayout } from './db';
@@ -16,6 +24,7 @@ interface CliContext {
   db: DatabaseSync;
   layout: RepoLayout;
   json: boolean;
+  history: HistoryIndex;
 }
 
 const HELP = `snap — 本地构建产物快照库
@@ -28,8 +37,9 @@ const HELP = `snap — 本地构建产物快照库
       归档产物目录为一个版本；整版成功后版本才出现在列表中。
       同内容文件（同版/跨版）在仓库中只存一份。
 
-  snap list <repo>
-      列出可见版本（归档中的暂存版、已撤下版本不显示）。
+  snap list <repo> [--all]
+      列出可见版本（归档中的暂存版、已撤下版本不显示）；加 --all 按原编号
+      列出全部版本（含已撤下/已整理），等价于 snap history。
 
   snap files <repo> <version>
       查看某版本的清单条目与内容摘要。
@@ -55,10 +65,19 @@ const HELP = `snap — 本地构建产物快照库
       撤下版本：列表立即隐藏、禁止新恢复；已开始的恢复可继续。
 
   snap gc <repo>
-      依据元数据回收无引用内容（可见版本/归档暂存/未交付恢复引用的内容保留）。
+      回收无引用内容，并一并整理撤版版本的历史清单与终态恢复记录
+      （压缩为 history/segments 下的紧凑段、分块清理明细、VACUUM 收缩）。
+      整理可中断、可重跑：强停后再次执行 gc 即续完；已整理历史仍可按
+      原编号用 history / files / task 查询。
+
+  snap history <repo>
+      按原始编号（归档顺序）列出全部版本，含已撤下/已整理版本及清单计数。
+
+  snap history-restore <repo> <version> <targetDir>
+      直接按（已整理或未整理的）完整清单把版本恢复到空目录，逐文件核验。
 
   snap stats <repo>
-      查看仓库元数据统计。
+      查看仓库元数据统计（版本、blob、活动恢复、暂存引用、整理段）。
 
 通用选项:
   --json    以 JSON 输出（便于脚本处理）
@@ -104,15 +123,46 @@ async function cmdArchive(ctx: CliContext, args: string[]): Promise<void> {
   );
 }
 
+function renderHistoryTable(rows: HistoryRow[]): void {
+  if (rows.length === 0) {
+    process.stdout.write('（暂无版本历史）\n');
+    return;
+  }
+  process.stdout.write('编号  版本                  状态      条目数   文件数   整理\n');
+  for (const r of rows) {
+    process.stdout.write(
+      `${String(r.id).padStart(4)}  ${r.version.padEnd(20)}  ${r.status.padEnd(9)}  ${String(
+        r.entryCount,
+      ).padStart(6)}   ${String(r.fileCount).padStart(6)}   ${r.compacted ? '已压缩' : '主表'}\n`,
+    );
+  }
+}
+
 function cmdList(ctx: CliContext, args: string[]): void {
-  if (args.length !== 0) fail('list 不接受额外参数');
+  // `list` 默认只显示可见版本；`list --all`（或 -a）按原编号列出全部版本，
+  // 与 `history` 等价，便于脚本用统一入口核对撤版/整理后的完整历史。
+  const showAll = args.includes('--all') || args.includes('-a');
+  const restArgs = args.filter((a) => a !== '--all' && a !== '-a');
+  if (restArgs.length !== 0) fail('用法: snap list [--all]');
+
+  if (showAll) {
+    const rows = ctx.history.historyRows();
+    if (ctx.json) {
+      // 同时给出 versions（与 list 默认 JSON 的键一致）与 history 明细。
+      emit(ctx, '', { versions: rows, history: rows });
+      return;
+    }
+    renderHistoryTable(rows);
+    return;
+  }
+
   const rows = listVersions(ctx.db);
   if (ctx.json) {
     emit(ctx, '', { versions: rows });
     return;
   }
   if (rows.length === 0) {
-    process.stdout.write('（暂无可见版本）\n');
+    process.stdout.write('（暂无可见版本；用 snap history 查看全部历史版本）\n');
     return;
   }
   process.stdout.write('版本                  条目数   数据量      创建时间\n');
@@ -130,10 +180,72 @@ function cmdFiles(ctx: CliContext, args: string[]): void {
     | { id: number; status: string }
     | undefined;
   if (!v) fail(`版本不存在: ${version}`);
-  const files = ctx.db
-    .prepare('SELECT rel, type, hash, size, mode FROM files WHERE version_id = ? ORDER BY rel')
-    .all(v.id);
-  emit(ctx, '', { version, status: v.status, entries: files });
+  // 已整理版本的明细在压缩 segment 中；未整理则回退主表。
+  const compacted = ctx.history.isVersionCompacted(v.id);
+  const entries =
+    ctx.history.entriesForVersion(v.id) ??
+    listVersionEntries(ctx.db, v.id);
+  if (ctx.json) {
+    emit(ctx, '', { version, status: v.status, compacted, entries });
+    return;
+  }
+  const lines = [
+    `版本 ${version}（状态 ${v.status}${compacted ? '，历史已整理压缩' : ''}）共 ${entries.length} 条:`,
+  ];
+  for (const e of entries) {
+    const digest = e.type === 'file' ? (e.hash ?? '').slice(0, 16) : e.type === 'symlink' ? `-> ${e.hash ?? ''}` : '<dir>';
+    lines.push(`  [${e.type.padEnd(7)}] ${e.rel}  ${digest}`);
+  }
+  process.stdout.write(lines.join('\n') + '\n');
+}
+
+function cmdHistory(ctx: CliContext, args: string[]): void {
+  // `snap history` 列出全部版本；`snap history <version>` 等价于 `snap files`。
+  if (args.length === 1) {
+    cmdFiles(ctx, args);
+    return;
+  }
+  if (args.length !== 0) fail('用法: snap history [version]');
+  const rows = ctx.history.historyRows();
+  if (ctx.json) {
+    emit(ctx, '', { history: rows });
+    return;
+  }
+  renderHistoryTable(rows);
+}
+
+async function cmdHistoryRestore(ctx: CliContext, args: string[]): Promise<number> {
+  if (args.length !== 2) fail('用法: snap history-restore <repo> <version> <targetDir>');
+  const [version, targetDir] = args;
+  assertValidVersion(version);
+  const v = ctx.db.prepare('SELECT * FROM versions WHERE version = ?').get(version) as
+    | { id: number; status: string }
+    | undefined;
+  if (!v) fail(`版本不存在: ${version}`);
+  const entries =
+    ctx.history.entriesForVersion(v.id) ?? listVersionEntries(ctx.db, v.id);
+  const r = await restoreFromEntries(ctx.layout, entries, targetDir);
+  if (ctx.json) {
+    emit(ctx, '', {
+      ok: r.corrupt === 0,
+      command: 'history-restore',
+      version,
+      status: v.status,
+      target: path.resolve(targetDir),
+      ...r,
+    });
+  } else {
+    const lines = [
+      `按历史清单恢复: ${version} -> ${targetDir}`,
+      `  共 ${r.total} 项 | 已核验交付 ${r.delivered} | 损坏 ${r.corrupt}`,
+    ];
+    for (const f of r.results.filter((x) => x.status === 'corrupt')) {
+      lines.push(`  [CORRUPT] ${f.rel}  -- ${f.error ?? ''}`);
+    }
+    lines.push(r.corrupt === 0 ? '结论: 清单恢复完整。' : '结论: 清单恢复存在损坏文件。');
+    process.stdout.write(lines.join('\n') + '\n');
+  }
+  return r.corrupt > 0 ? 2 : 0;
 }
 
 function renderProgress(
@@ -190,25 +302,14 @@ function cmdTask(ctx: CliContext, args: string[]): number {
   if (args.length !== 1) fail('用法: snap task <repo> <taskId>');
   const taskId = Number(args[0]);
   if (!Number.isInteger(taskId)) fail('taskId 必须是整数');
-  return renderProgress(ctx, getProgress(ctx.db, taskId), null);
+  // 已整理的终态任务从 segment 重建进度；否则读主表。
+  const p = ctx.history.taskProgress(taskId) ?? getProgress(ctx.db, taskId);
+  return renderProgress(ctx, p, null);
 }
 
 function cmdTasks(ctx: CliContext, args: string[]): void {
   if (args.length !== 0) fail('tasks 不接受额外参数');
-  const rows = ctx.db
-    .prepare(
-      `SELECT t.id, t.version_id, v.version AS version, t.target_dir, t.state,
-              t.created_at, t.updated_at,
-              SUM(CASE WHEN rf.status='delivered' THEN 1 ELSE 0 END) AS delivered,
-              SUM(CASE WHEN rf.status='corrupt'   THEN 1 ELSE 0 END) AS corrupt,
-              SUM(CASE WHEN rf.status='pending'   THEN 1 ELSE 0 END) AS pending,
-              COUNT(rf.id) AS total
-         FROM restore_tasks t
-         JOIN versions v ON v.id = t.version_id
-         LEFT JOIN restore_files rf ON rf.task_id = t.id
-        GROUP BY t.id ORDER BY t.id`,
-    )
-    .all();
+  const rows = ctx.history.mergedTaskSummaries();
   emit(ctx, '', { tasks: rows });
 }
 
@@ -237,14 +338,23 @@ function cmdRemove(ctx: CliContext, args: string[]): void {
 
 async function cmdGc(ctx: CliContext, args: string[]): Promise<void> {
   if (args.length !== 0) fail('gc 不接受额外参数');
-  const r = await runGc(ctx.db, ctx.layout);
+  const r = await runReclaim(ctx.db, ctx.layout);
+  const t = r.tidy;
+  const tidyLines = [
+    '历史整理:',
+    `  压缩清单版本: ${t.compactedVersions}（新段 ${t.manifestSegmentsPublished}），` +
+      `压缩恢复任务: ${t.compactedTasks}（新段 ${t.recordSegmentsPublished}）`,
+    `  清理明细行: 清单 ${t.deletedFileRows} 行 / 恢复记录 ${t.deletedRecordRows} 行`,
+    `  紧凑段占用: ${humanBytes(t.segmentBytes)}；元数据收缩 VACUUM: ${t.vacuumed ? '完成' : '跳过'}`,
+  ];
+  const gcLines = [
+    '内容回收:',
+    `  扫描内容块: ${r.scannedBlobs}，保留: ${r.keptBlobs}，释放: ${r.deletedBlobs}`,
+    `  释放空间: ${humanBytes(r.bytesFreed)}`,
+  ];
   emit(
     ctx,
-    [
-      '回收完成:',
-      `  扫描内容块: ${r.scannedBlobs}，保留: ${r.keptBlobs}，释放: ${r.deletedBlobs}`,
-      `  释放空间: ${humanBytes(r.bytesFreed)}`,
-    ].join('\n') + '\n',
+    ['回收与整理完成:', ...tidyLines, ...gcLines].join('\n') + '\n',
     { ok: true, command: 'gc', ...r },
   );
 }
@@ -272,7 +382,7 @@ export async function main(argv: string[]): Promise<number> {
   const rest = args.slice(2);
 
   const { db, layout } = openRepo(repo);
-  const ctx: CliContext = { db, layout, json };
+  const ctx: CliContext = { db, layout, json, history: new HistoryIndex(db, layout) };
   try {
     switch (cmd) {
       case 'init':
@@ -288,6 +398,12 @@ export async function main(argv: string[]): Promise<number> {
       case 'files':
         cmdFiles(ctx, rest);
         return 0;
+      case 'history':
+        cmdHistory(ctx, rest);
+        return 0;
+      case 'history-restore':
+      case 'restore-history':
+        return await cmdHistoryRestore(ctx, rest);
       case 'restore':
         return await cmdRestore(ctx, rest);
       case 'resume':
@@ -304,6 +420,9 @@ export async function main(argv: string[]): Promise<number> {
         cmdRemove(ctx, rest);
         return 0;
       case 'gc':
+      case 'tidy':
+      case 'compact':
+      case 'reclaim':
         await cmdGc(ctx, rest);
         return 0;
       case 'stats':

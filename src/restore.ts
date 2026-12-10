@@ -14,6 +14,7 @@ import {
 import { blobPath, mkdirp, safeJoin } from './util';
 import { fire } from './hooks';
 import { runGc } from './gc';
+import { HistoryIndex } from './history';
 
 interface FileRow {
   id: number;
@@ -104,23 +105,24 @@ export function getProgress(db: DatabaseSync, taskId: number): RestoreProgress {
   return { task, total: files.length, delivered, pending, corrupt, files };
 }
 
-/** 交付单个目录条目；任何失败都转为 corrupt 记录，不中断同版其他文件。 */
-function deliverOne(
-  db: DatabaseSync,
+export interface EntryDelivery {
+  status: 'delivered' | 'corrupt';
+  error: string | null;
+}
+
+/**
+ * 交付单个清单条目到目标目录（不依赖恢复任务行）：
+ * 目录/符号链接原样重建；普通文件重新计算 blob sha256 核验，
+ * 走同目录临时文件 + 原子 rename，失败返回 corrupt 原因而不抛断整批。
+ * 恢复任务的逐文件落库与 `history-restore` 命令共用这一核心。
+ */
+export function deliverEntry(
   layout: RepoLayout,
-  taskId: number,
   target: string,
-  f: RestoreFileState,
-): void {
+  f: Pick<RestoreFileState, 'rel' | 'type' | 'hash' | 'size' | 'mode'>,
+): EntryDelivery {
   const dest = safeJoin(target, f.rel);
   mkdirp(path.dirname(dest));
-
-  const mark = (status: 'delivered' | 'corrupt', error: string | null): void => {
-    db.prepare(
-      'UPDATE restore_files SET status = ?, error = ?, attempts = attempts + 1 WHERE id = ?',
-    ).run(status, error, f.id);
-    db.prepare("UPDATE restore_tasks SET updated_at = datetime('now') WHERE id = ?").run(taskId);
-  };
 
   try {
     if (f.type === 'dir') {
@@ -130,8 +132,7 @@ function deliverOne(
       } catch {
         /* 权限调整失败不致命 */
       }
-      mark('delivered', null);
-      return;
+      return { status: 'delivered', error: null };
     }
 
     if (f.type === 'symlink') {
@@ -141,27 +142,24 @@ function deliverOne(
         if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
       }
       fs.symlinkSync(f.hash ?? '', dest);
-      mark('delivered', null);
-      return;
+      return { status: 'delivered', error: null };
     }
 
     // 普通文件：blob 必须物理存在且 sha256 重新核验通过，否则记为损坏。
     const src = blobPath(layout.blobRoot, f.hash as string);
     if (!fs.existsSync(src)) {
-      mark('corrupt', `blob 缺失: ${f.hash}`);
-      return;
+      return { status: 'corrupt', error: `blob 缺失: ${f.hash}` };
     }
     const buf = fs.readFileSync(src);
     const actual = crypto.createHash('sha256').update(buf).digest('hex');
     if (actual !== f.hash) {
-      mark('corrupt', `blob 校验失败: 期望 ${f.hash}，实际 ${actual}`);
-      return;
+      return { status: 'corrupt', error: `blob 校验失败: 期望 ${f.hash}，实际 ${actual}` };
     }
 
     // 同目录临时文件 + 原子 rename，保证"已确认交付"的文件不会出现半截内容。
     const tmp = path.join(
       path.dirname(dest),
-      `.snap-tmp-${taskId}-${f.id}-${crypto.randomBytes(4).toString('hex')}`,
+      `.snap-tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`,
     );
     fs.writeFileSync(tmp, buf);
     try {
@@ -170,10 +168,68 @@ function deliverOne(
       /* 权限调整失败不致命 */
     }
     fs.renameSync(tmp, dest);
-    mark('delivered', null);
+    return { status: 'delivered', error: null };
   } catch (err) {
-    mark('corrupt', `交付异常: ${(err as Error).message}`);
+    return { status: 'corrupt', error: `交付异常: ${(err as Error).message}` };
   }
+}
+
+/** 交付单个目录条目；任何失败都转为 corrupt 记录，不中断同版其他文件。 */
+function deliverOne(
+  db: DatabaseSync,
+  layout: RepoLayout,
+  taskId: number,
+  target: string,
+  f: RestoreFileState,
+): void {
+  const mark = (status: 'delivered' | 'corrupt', error: string | null): void => {
+    db.prepare(
+      'UPDATE restore_files SET status = ?, error = ?, attempts = attempts + 1 WHERE id = ?',
+    ).run(status, error, f.id);
+    db.prepare("UPDATE restore_tasks SET updated_at = datetime('now') WHERE id = ?").run(taskId);
+  };
+
+  const r = deliverEntry(layout, target, f);
+  mark(r.status, r.error);
+}
+
+export interface DirectRestoreResult {
+  total: number;
+  delivered: number;
+  corrupt: number;
+  results: Array<{ rel: string; status: 'delivered' | 'corrupt'; error: string | null }>;
+}
+
+/**
+ * 不经过恢复任务，直接按一份完整清单把版本恢复到空目录
+ * （`snap history-restore` 用它验证已整理历史 segment 的完整可恢复性）。
+ * 与任务恢复相同的核验/原子交付规则；损坏条目计数并继续，调用方按
+ * corrupt 数决定退出码 2。
+ */
+export async function restoreFromEntries(
+  layout: RepoLayout,
+  entries: EntryRecord[],
+  targetDir: string,
+): Promise<DirectRestoreResult> {
+  const target = path.resolve(targetDir);
+  if (fs.existsSync(target) && isDirNonEmpty(target)) {
+    throw new Error(`恢复目标目录非空，请使用空目录: ${target}`);
+  }
+  mkdirp(target);
+
+  const ordered = [...entries].sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+  const results: DirectRestoreResult['results'] = [];
+  let delivered = 0;
+  let corrupt = 0;
+  for (const e of ordered) {
+    await fire(`history-restore:file:${e.rel}`);
+    await fire('history-restore:file');
+    const r = deliverEntry(layout, target, e);
+    results.push({ rel: e.rel, status: r.status, error: r.error });
+    if (r.status === 'delivered') delivered += 1;
+    else corrupt += 1;
+  }
+  return { total: entries.length, delivered, corrupt, results };
 }
 
 export interface RunResult {
@@ -195,7 +251,10 @@ export async function runRestore(
 ): Promise<RunResult> {
   const task = getTask(db, taskId);
   if (task.state !== 'active') {
-    return { progress: getProgress(db, taskId), newlyDelivered: 0, newlyCorrupt: 0 };
+    // 终态任务的明细可能已被整理压缩进 segment：优先返回压缩段中的完整
+    // 进度（与 `task` 命令口径一致），否则读主表。
+    const progress = new HistoryIndex(db, layout).taskProgress(taskId) ?? getProgress(db, taskId);
+    return { progress, newlyDelivered: 0, newlyCorrupt: 0 };
   }
 
   let newlyDelivered = 0;
