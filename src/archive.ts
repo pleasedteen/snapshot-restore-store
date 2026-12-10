@@ -111,6 +111,8 @@ export interface ArchiveResult {
   blobCount: number;
   bytesStored: number;
   uniqueBlobs: number;
+  /** 备份流水回执（事件序号），灾备重建按此定位当时的可见版本。 */
+  receipt: number;
 }
 
 /**
@@ -167,7 +169,8 @@ export async function archive(
     bytesStored += e.size;
   }
 
-  // 整版提交：清单写入、blob 引用计数从暂存转正、版本转可见，单一事务。
+  // 整版提交：清单写入、blob 引用计数从暂存转正、版本转可见、备份事件落流水，
+  // 全部在单一事务：版本可见与备份回执原子一致，备份盘离线也不影响提交。
   const insertFile = db.prepare(
     'INSERT INTO files (version_id, rel, type, hash, size, mode) VALUES (?, ?, ?, ?, ?, ?)',
   );
@@ -187,17 +190,31 @@ export async function archive(
     ).run(versionId, versionId);
     db.prepare('DELETE FROM archive_staging WHERE version_id = ?').run(versionId);
     db.prepare("UPDATE versions SET status = 'visible', created_at = datetime('now') WHERE id = ?").run(versionId);
+
+    // 备份事件：完整清单随事件记录，补备时无需重新拼清单；
+    // 事件引用的 blob 登记为"待补备"，成为 GC 的第四类引用。
+    const payload = JSON.stringify({ version, entries });
+    const journalInfo = db
+      .prepare('INSERT INTO backup_journal (kind, payload) VALUES (?, ?)')
+      .run('archive', payload);
+    const receipt = Number(journalInfo.lastInsertRowid);
+    const insPending = db.prepare(
+      'INSERT OR IGNORE INTO backup_pending_blobs (sha256, size) VALUES (?, ?)',
+    );
+    for (const e of entries) {
+      if (e.type === 'file' && e.hash) insPending.run(e.hash, e.size);
+    }
     db.prepare('COMMIT').run();
+    return {
+      versionId,
+      entryCount: entries.length,
+      blobCount,
+      bytesStored,
+      uniqueBlobs: distinct.size,
+      receipt,
+    };
   } catch (err) {
     db.prepare('ROLLBACK').run();
     throw err;
   }
-
-  return {
-    versionId,
-    entryCount: entries.length,
-    blobCount,
-    bytesStored,
-    uniqueBlobs: distinct.size,
-  };
 }

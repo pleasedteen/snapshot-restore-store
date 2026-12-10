@@ -30,15 +30,28 @@ export function listVersions(db: DatabaseSync): VersionSummary[] {
  * - 立刻标记 removed，版本列表隐藏、不能再发起该版本的新恢复
  * - 不删除任何 blob；内容释放完全交给后续回收按引用判定
  * - 已开始的恢复任务不受影响，可继续/接续执行
+ * - 与状态切换同一事务写入备份流水（撤版回执），备份盘离线也不受影响
  */
-export function removeVersion(db: DatabaseSync, version: string): VersionSummary {
+export function removeVersion(db: DatabaseSync, version: string): VersionSummary & { receipt: number } {
   const row = db.prepare('SELECT id, status FROM versions WHERE version = ?').get(version) as
     | { id: number; status: string }
     | undefined;
   if (!row) throw new Error(`版本不存在: ${version}`);
   if (row.status === 'removed') throw new Error(`版本 ${version} 已经处于撤下状态`);
 
-  db.prepare("UPDATE versions SET status = 'removed' WHERE id = ?").run(row.id);
+  db.exec('BEGIN IMMEDIATE');
+  let receipt: number;
+  try {
+    db.prepare("UPDATE versions SET status = 'removed' WHERE id = ?").run(row.id);
+    const info = db
+      .prepare('INSERT INTO backup_journal (kind, payload) VALUES (?, ?)')
+      .run('remove', JSON.stringify({ version }));
+    receipt = Number(info.lastInsertRowid);
+    db.prepare('COMMIT').run();
+  } catch (err) {
+    db.prepare('ROLLBACK').run();
+    throw err;
+  }
   const summary = db
     .prepare(
       `SELECT v.id, v.version, v.status, v.created_at AS createdAt,
@@ -47,7 +60,7 @@ export function removeVersion(db: DatabaseSync, version: string): VersionSummary
         WHERE v.id = ? GROUP BY v.id`,
     )
     .get(row.id) as VersionSummary;
-  return summary;
+  return { ...summary, receipt };
 }
 
 export interface RepoStats {
@@ -56,6 +69,9 @@ export interface RepoStats {
   blobBytes: number;
   activeRestores: number;
   stagingRefs: number;
+  /** 尚未传到备份盘的归档/撤版事件数与内容块数（GC 保底引用依据）。 */
+  pendingBackupEvents: number;
+  pendingBackupBlobs: number;
 }
 
 /** 仓库统计（测试夹具与排障用，只读元数据）。 */
@@ -76,5 +92,7 @@ export function repoStats(db: DatabaseSync): RepoStats {
     blobBytes: Number(blobRow.s),
     activeRestores: count("SELECT COUNT(*) AS n FROM restore_tasks WHERE state='active'"),
     stagingRefs: count('SELECT COUNT(*) AS n FROM archive_staging'),
+    pendingBackupEvents: count('SELECT COUNT(*) AS n FROM backup_journal WHERE synced = 0'),
+    pendingBackupBlobs: count('SELECT COUNT(*) AS n FROM backup_pending_blobs'),
   };
 }

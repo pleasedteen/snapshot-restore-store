@@ -4,6 +4,13 @@
  * 通过环境变量 SNAP_HOOKS 配置：JSON 数组，每项形如
  *   { "event": "archive:file", "at": 2, "sleepMs": 500, "blockFile": "/tmp/x.flag" }
  *
+ * 已知事件点：
+ *   archive:file          归档每个文件内容入库前
+ *   gc:start              回收开始前
+ *   restore:file          恢复每个条目交付前（另有 restore:file:<rel> 精确到路径）
+ *   backup:sync:start     增量补备开始前
+ *   backup:sync:event     补备每个事件落盘前（用于 SIGKILL 续跑/离线窗口控制）
+ *
  * - at: 第几次触发（从 1 开始，按当前进程内顺序计数），默认第 1 次
  * - sleepMs: 触发后睡眠的毫秒数（模拟慢 IO / 暂停在读写阶段）
  * - blockFile: 若设置，触发后每 50ms 检查该文件，文件存在就一直等待，

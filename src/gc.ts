@@ -6,12 +6,14 @@ import { blobPath } from './util';
 import { fire } from './hooks';
 
 /**
- * 基于仓库元数据计算"仍被引用"的 blob 集合，来源只有三类：
+ * 基于仓库元数据计算"仍被引用"的 blob 集合，来源有四类：
  *   1. 可见版本（status='visible'）文件清单引用的内容
  *   2. 进行中的归档：archive_staging 暂存引用（即使归档暂停在内容读写阶段）
  *   3. 活动恢复任务中"尚未交付"的文件（restore_files.status='pending'）
+ *   4. 尚未传到备份盘的归档内容：backup_pending_blobs（离线增量备份保底引用，
+ *      保证补备完成前内容物理不丢；备份盘离线时 gc 仍可正常回收其他内容）
  *
- * 已撤下版本、已交付的恢复文件、已取消/已完成任务都不构成引用；
+ * 已撤下版本、已交付的恢复文件、已取消/已完成任务、已补备内容都不构成引用；
  * 因此撤版后已交付且无其他引用的内容，会在下一轮回收时释放——
  * 即使同一恢复仍因损坏文件而未完成（损坏行不保留内容引用）。
  *
@@ -57,6 +59,20 @@ export async function runGc(db: DatabaseSync, layout: RepoLayout): Promise<GcRep
        JOIN restore_files rf ON rf.hash = b.sha256 AND rf.type = 'file'
        JOIN restore_tasks rt ON rt.id = rf.task_id
       WHERE rt.state = 'active' AND rf.status = 'pending'`,
+  );
+  // 4. 离线备份保底：backup_pending_blobs 记录"备份盘尚需负责"的内容。
+  //    归档事务无条件登记；只有当某 blob 不再被任何未同步归档事件引用时，
+  //    sync 才把它移除。因此它同时覆盖：
+  //      a) 基线之后新增、尚未补传的 blob；
+  //      b) 基线本已包含、但在补备窗口内被撤版/回收的 blob（备份盘离线时
+  //         若物理释放，重连后将无法补齐）。
+  //    baseline_seq > 0 门槛保证：从未建立备份基线的仓库完全不受影响，
+  //    GC 行为与引入备份功能前一致；一旦建立基线，保底即刻生效。
+  collect(
+    `SELECT DISTINCT b.id AS id
+       FROM blobs b
+       JOIN backup_pending_blobs p ON p.sha256 = b.sha256
+       JOIN backup_state s ON s.id = 1 AND s.baseline_seq > 0`,
   );
 
   const stale = allBlobs.filter((b) => !reachable.has(b.id));

@@ -76,6 +76,36 @@ CREATE TABLE IF NOT EXISTS restore_files (
   UNIQUE (task_id, rel)
 );
 CREATE INDEX IF NOT EXISTS idx_rfiles_task ON restore_files(task_id, status);
+
+-- ===========================================================================
+-- 离线增量备份
+--
+-- 事件流水：归档成功 / 撤版成功都在"让操作生效的同一个事务"里追加一条事件，
+-- seq 单调递增，即返回给用户的成功回执。备份盘离线时事件只在主库累积，
+-- 备份盘重新可用后由 "snap backup sync" 补传，任何主库操作都不依赖备份盘。
+CREATE TABLE IF NOT EXISTS backup_journal (
+  id      INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind    TEXT NOT NULL CHECK (kind IN ('archive','remove')),
+  payload TEXT NOT NULL,
+  synced  INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- 未补备归档事件所引用的 blob（按 sha256 去重）。
+-- 这是 GC 的第四类引用：内容尚未到达备份盘前，即使版本已撤、
+-- 恢复引用全部消失，gc 也不得物理释放，保证重连后总能补齐。
+CREATE TABLE IF NOT EXISTS backup_pending_blobs (
+  sha256 TEXT PRIMARY KEY,
+  size   INTEGER NOT NULL
+);
+
+-- 单行状态：基线覆盖到的事件序号（基线建立后，seq <= baseline_seq 的事件
+-- 都已包含在基线清单内，补备只需要传更大的 seq）。
+CREATE TABLE IF NOT EXISTS backup_state (
+  id           INTEGER PRIMARY KEY CHECK (id = 1),
+  baseline_seq INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO backup_state (id, baseline_seq) VALUES (1, 0);
 `;
 
 export interface RepoLayout {
